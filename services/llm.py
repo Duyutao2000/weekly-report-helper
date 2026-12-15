@@ -109,7 +109,7 @@ def generate_report(tasks_text: str, plans_text: str = "") -> str:
     """
     template = _load_template("report_prompt.txt")
     prompt = template.replace("{tasks}", tasks_text).replace("{plans}", plans_text)
-    return _call_api(prompt, system_prompt="你是一个专业的周报撰写助手，擅长将技术开发任务转化为书面化、成果导向的周报。你始终保留所有技术细节（表名、字段名、技术方案、系统名），只润色语言表达。")
+    return _call_api(prompt, system_prompt="你是一位周报撰写助手，读者是部门领导。你要把零散、细碎的技术工作记录归纳合并成领导看得懂的简明成果，用业务语言表述，弱化技术实现细节。")
 
 
 def generate_plan(tasks_text: str) -> str:
