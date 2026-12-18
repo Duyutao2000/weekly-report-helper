@@ -7,7 +7,7 @@
 
 from datetime import datetime, date
 from sqlalchemy.orm import Session
-from sqlalchemy import and_
+from sqlalchemy import and_, func
 from sqlalchemy.orm import joinedload
 from core.models import Task, Project
 
@@ -76,7 +76,7 @@ def get_tasks_by_week(
         q = q.filter(Task.is_deleted == False)
     return (
         q.join(Project)
-        .order_by(Project.created_at.asc(), Task.created_at.asc())
+        .order_by(Project.created_at.asc(), Task.sort_order.asc(), Task.created_at.asc())
         .all()
     )
 
@@ -171,7 +171,7 @@ def get_all_tasks(
     return (
         q.join(Project)
         .options(joinedload(Task.project))
-        .order_by(Task.week_start.desc(), Project.created_at.asc(), Task.created_at.asc())
+        .order_by(Task.week_start.desc(), Project.created_at.asc(), Task.sort_order.asc(), Task.created_at.asc())
         .all()
     )
 
@@ -330,6 +330,48 @@ def get_leaf_hours_total(session: Session, week_start: date, week_end: date) -> 
 # ──────────────────────────────────────────────
 # 写操作
 # ──────────────────────────────────────────────
+def reorder_tasks(session: Session, ordered_ids: list[int]) -> int:
+    """
+    按给定的任务 ID 顺序重排同级任务的 sort_order。
+
+    前端拖拽后传入某一层级（同项目 + 同父任务 + 同周）的完整 ID 顺序，
+    本函数按顺序赋予 sort_order = 0, 1, 2, ...。
+
+    参数:
+        ordered_ids: 拖拽后的任务 ID 有序列表
+
+    返回:
+        重排的任务数量
+
+    异常:
+        ValueError: ID 为空、存在重复、任务不存在、或任务不属于同一层级
+    """
+    if not ordered_ids:
+        raise ValueError("排序列表不能为空")
+    if len(set(ordered_ids)) != len(ordered_ids):
+        raise ValueError("排序列表存在重复 ID")
+
+    tasks = []
+    for tid in ordered_ids:
+        task = get_task(session, tid)
+        if not task:
+            raise ValueError(f"任务 {tid} 不存在或已删除")
+        tasks.append(task)
+
+    # 校验同层级：project_id + parent_id + week 三者必须一致，防止跨层级拖拽
+    first = tasks[0]
+    scope = (first.project_id, first.parent_id, first.week_start, first.week_end)
+    for t in tasks[1:]:
+        if (t.project_id, t.parent_id, t.week_start, t.week_end) != scope:
+            raise ValueError("只能对同一项目、同一父任务、同一周的任务排序")
+
+    for index, task in enumerate(tasks):
+        task.sort_order = float(index)
+        task.updated_at = datetime.now()
+    session.commit()
+    return len(tasks)
+
+
 def create_task(
     session: Session,
     project_id: int,
@@ -367,6 +409,17 @@ def create_task(
 
     validated_hours = validate_hours(hours)
 
+    # 新任务追加到「同项目 + 同父任务 + 同周」的队尾，sort_order 取当前最大值 + 1
+    max_order = session.query(func.max(Task.sort_order)).filter(
+        Task.project_id == project_id,
+        Task.parent_id == parent_id,
+        Task.week_start == week_start,
+        Task.week_end == week_end,
+        Task.is_deleted == False,
+    ).scalar()
+    # 空分组（首个任务）从 0 起，与迁移回填的序号口径一致
+    next_order = float(max_order) + 1.0 if max_order is not None else 0.0
+
     task = Task(
         project_id=project_id,
         description=desc,
@@ -375,6 +428,7 @@ def create_task(
         week_start=week_start,
         week_end=week_end,
         parent_id=parent_id,
+        sort_order=next_order,
     )
     session.add(task)
     session.commit()

@@ -27,6 +27,7 @@ from services.task import (
     create_task, update_task, complete_task, undo_complete_task,
     delete_task, get_task, get_tasks_by_week, get_completed_tasks_by_week,
     get_week_total_hours, get_week_completed_hours, get_tasks_grouped_by_project, get_all_tasks, validate_hours,
+    reorder_tasks,
 )
 from services.plan import (
     create_plan, update_plan, delete_plan,
@@ -117,6 +118,13 @@ TREE_CSS = """<style>
 .tree .add-form input { font-size: 13px; padding: 3px 6px; border: 1px solid #4caf50; border-radius: 3px; }
 .tree .add-form button { font-size: 12px; padding: 3px 8px; border: 1px solid #ccc; border-radius: 3px; cursor: pointer; background: #f8f8f8; }
 .tree .add-form button:hover { background: #e8e8e8; }
+/* 拖拽排序：手柄 + 放置指示线 */
+.tree .drag-handle { cursor: grab; color: #bbb; font-size: 13px; padding: 0 3px; user-select: none; line-height: 1; }
+.tree .drag-handle:active { cursor: grabbing; }
+.tree .drag-node { transition: opacity 0.1s; }
+.tree .drag-node.dragging { opacity: 0.35; }
+.tree .drag-node.drop-before { box-shadow: inset 0 2px 0 #4caf50; }
+.tree .drag-node.drop-after { box-shadow: inset 0 -2px 0 #4caf50; }
 </style>"""
 
 GOAL_CSS = """<style>
@@ -225,6 +233,57 @@ function submitAddSubtask(parentType, parentId) {
     if (!name) { alert('请输入任务名称'); return; }
     sendCmd('add_subtask', {parent_type: parentType, parent_id: parentId, name: name, hours: parseFloat(hours) || 0});
     form.style.display = 'none';
+}
+// ── 拖拽排序（仅同一 drag-scope 内：同项目 + 同父任务 + 同周）──
+function dragStart(ev) {
+    var handle = ev.currentTarget;
+    var node = handle.closest('.drag-node');
+    if (!node) { ev.preventDefault(); return; }
+    window._dragSrc = node;
+    window._dragScope = node.getAttribute('data-scope');
+    node.classList.add('dragging');
+    ev.dataTransfer.effectAllowed = 'move';
+    try { ev.dataTransfer.setData('text/plain', node.getAttribute('data-task-id')); } catch (e) {}
+}
+function dragOver(ev, node) {
+    if (!window._dragSrc) return;
+    if (node.getAttribute('data-scope') !== window._dragScope) return;  // 跨层级禁止放置
+    ev.stopPropagation();
+    ev.preventDefault();
+    ev.dataTransfer.dropEffect = 'move';
+    var rect = node.getBoundingClientRect();
+    var before = ev.clientY < rect.top + rect.height / 2;
+    clearDropMarks();
+    node.classList.add(before ? 'drop-before' : 'drop-after');
+    window._dropTarget = node;
+    window._dropBefore = before;
+}
+function clearDropMarks() {
+    document.querySelectorAll('.tree .drop-before, .tree .drop-after').forEach(function (n) {
+        n.classList.remove('drop-before'); n.classList.remove('drop-after');
+    });
+}
+function dragDrop(ev) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    clearDropMarks();
+    var src = window._dragSrc, target = window._dropTarget, scope = window._dragScope;
+    if (src && target && scope && src !== target) {
+        if (window._dropBefore) target.parentNode.insertBefore(src, target);
+        else target.parentNode.insertBefore(src, target.nextSibling);
+        // 按 DOM 顺序收集当前层级的全部任务 ID，发给后端重排
+        var ids = [];
+        document.querySelectorAll(".tree .drag-node[data-scope='" + scope + "']").forEach(function (n) {
+            ids.push(Number(n.getAttribute('data-task-id')));
+        });
+        if (ids.length > 0) sendCmd('reorder', {ids: ids});
+    }
+    dragEnd();
+}
+function dragEnd() {
+    if (window._dragSrc) window._dragSrc.classList.remove('dragging');
+    clearDropMarks();
+    window._dragSrc = null; window._dropTarget = null; window._dragScope = null; window._dropBefore = null;
 }
 """
 
@@ -390,16 +449,31 @@ def _render_task_node(task, indent=12):
     hours_str = f"{task.hours}h" if task.hours is not None else "-"
     desc = task.description.replace("'", "\\'").replace('"', '&quot;')
 
-    # 加载子任务（如果未预加载）
-    children = sorted(task.children, key=lambda c: c.created_at or datetime.min) if task.children else []
+    # 拖拽作用域：同项目 + 同父任务 + 同周，只有同 scope 的节点之间可互相排序
+    scope = f"{task.project_id}:{task.parent_id}:{task.week_start}:{task.week_end}"
+    handle = (
+        f'<span class="drag-handle" draggable="true" title="按住拖动排序" '
+        f'ondragstart="dragStart(event)" ondragend="dragEnd()"'
+        f'onclick="event.stopPropagation()">⠿</span>'
+    )
+    drop_attrs = f'ondragover="dragOver(event,this)" ondrop="dragDrop(event)"'
+
+    # 加载子任务（按 sort_order 排序）
+    children = sorted(
+        task.children, key=lambda c: (c.sort_order, c.created_at or datetime.min)
+    ) if task.children else []
     active_children = [c for c in children if not c.is_deleted]
     has_children = len(active_children) > 0
 
     if has_children:
         # 父任务：用 details/summary 包裹，不显示复选框
-        parts.append(f'<details open style="margin-left:{indent}px">')
+        parts.append(
+            f'<details open class="drag-node" data-task-id="{tid}" data-scope="{scope}" '
+            f'{drop_attrs} style="margin-left:{indent}px">'
+        )
         parts.append(
             f'<summary style="list-style:none;cursor:pointer;padding:4px 8px;border-radius:4px;display:flex;align-items:center;gap:4px">'
+            f'{handle}'
             f'<span style="font-size:10px;width:14px;color:#888">▶</span>'
             f'<span class="task-name" id="name_task_{tid}" style="font-weight:500">{desc}</span>'
             f'<span class="task-hours" id="hours_task_{tid}" style="cursor:pointer" '
@@ -423,7 +497,9 @@ def _render_task_node(task, indent=12):
     else:
         # 叶子任务：显示复选框
         parts.append(
-            f'<div class="task-row {done_class}" id="row_task_{tid}" style="margin-left:{indent}px">'
+            f'<div class="task-row drag-node {done_class}" id="row_task_{tid}" '
+            f'data-task-id="{tid}" data-scope="{scope}" {drop_attrs} style="margin-left:{indent}px">'
+            f'{handle}'
             f'<input type="checkbox" id="cb_task_{tid}" {checked} '
             f'onchange="toggleTask({tid}, this.checked)">'
             f'<span class="task-name" id="name_task_{tid}">{desc}</span>'
@@ -450,7 +526,7 @@ def _render_current_week_tree(ws, we):
     try:
         all_tasks = s.query(Task).filter(
             Task.week_start == ws, Task.week_end == we, Task.is_deleted == False,
-        ).options(joinedload(Task.project), joinedload(Task.children)).order_by(Task.created_at.asc()).all()
+        ).options(joinedload(Task.project), joinedload(Task.children)).order_by(Task.sort_order.asc(), Task.created_at.asc()).all()
     finally:
         s.close()
 
@@ -473,7 +549,10 @@ def _render_current_week_tree(ws, we):
     for g in proj_map.values():
         proj, all_t, total_h = g["project"], g["tasks"], round(g["total_hours"], 1)
         pid = proj.id
-        top_tasks = [t for t in all_t if t.parent_id is None]
+        top_tasks = sorted(
+            [t for t in all_t if t.parent_id is None],
+            key=lambda t: (t.sort_order, t.created_at or datetime.min),
+        )
         pname = proj.name.replace("'", "\\'")
 
         parts.append('<details open>')
@@ -944,6 +1023,8 @@ def build_app():
                     s.commit()
                 elif action == "delete_task":
                     delete_task(s, payload["id"])
+                elif action == "reorder":
+                    reorder_tasks(s, [int(x) for x in payload["ids"]])
                 elif action == "delete_plan": delete_plan(s, payload["id"])
                 elif action == "edit_name":
                     if payload["type"] == "project": update_project(s, payload["id"], payload["value"])
@@ -1086,7 +1167,7 @@ def build_app():
             has_kids = task.id in children_map
             body = f"**{desc}**" if has_kids else desc
             lines.append(f"{prefix}- {body}{hours_str}")
-            for child in sorted(children_map.get(task.id, []), key=lambda c: c.created_at or datetime.min):
+            for child in sorted(children_map.get(task.id, []), key=lambda c: (c.sort_order, c.created_at or datetime.min)):
                 _build_md_tree(lines, child, children_map, depth + 1)
 
         def handle_export(ws_s, we_s, proj, status, kw):
@@ -1124,7 +1205,7 @@ def build_app():
                     all_ids = {t.id for t in pts}
                     # 根节点：parent_id 为 None 或父节点不在当前集合中
                     roots = [t for t in pts if t.parent_id is None or t.parent_id not in all_ids]
-                    roots.sort(key=lambda t: t.created_at or datetime.min)
+                    roots.sort(key=lambda t: (t.sort_order, t.created_at or datetime.min))
                     # 子节点映射
                     children_map = defaultdict(list)
                     for t in pts:
@@ -1135,12 +1216,22 @@ def build_app():
                     lines.append("")
 
             md_text = "\n".join(lines)
-            # 通过 toast HTML 中的 img onload 自动复制（绕过 Gradio JS 链的参数传递问题）
+            # 通过 toast HTML 中的 img onload 自动复制（绕过 Gradio JS 链的参数传递问题）。
+            # 关键：toast HTML 每次必须不同 —— 若两次返回完全相同的字符串，Gradio 会复用
+            # 已有 DOM，img 不重新加载，onload 不触发，表现为"第二次导出失效"。
+            # data-nonce 用时间戳保证字符串唯一，强制前端重建 img 节点。
+            nonce = datetime.now().timestamp()
             toast_html = (
                 '<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"'
-                ' style="display:none"'
+                f' data-nonce="{nonce}" style="display:none"'
                 ' onload="var ta=document.querySelector(\'#export-md-box textarea\');'
-                'if(ta&&ta.value)navigator.clipboard.writeText(ta.value)">'
+                'if(!ta||!ta.value)return;var t=ta.value;'
+                'var fb=function(){var x=document.createElement(\'textarea\');x.value=t;'
+                'x.style.position=\'fixed\';x.style.left=\'-9999px\';document.body.appendChild(x);'
+                'x.select();try{document.execCommand(\'copy\');}catch(e){}'
+                'document.body.removeChild(x);};'
+                'if(navigator.clipboard&&navigator.clipboard.writeText){'
+                'navigator.clipboard.writeText(t).catch(fb);}else{fb();}">'
                 '<span style="color:#2e7d32">✅ 已复制到剪贴板</span>'
             )
             return md_text, toast_html

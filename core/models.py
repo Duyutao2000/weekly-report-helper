@@ -79,6 +79,7 @@ class Task(Base):
         comment="任务状态：pending / completed"
     )
     parent_id = Column(Integer, ForeignKey("tasks.id"), nullable=True, comment="父任务 ID（NULL = 顶层任务）")
+    sort_order = Column(Float, nullable=False, default=0.0, comment="同级任务显示顺序（越小越靠前，0 起）")
     week_start = Column(Date, nullable=False, comment="所属周开始日期")
     week_end = Column(Date, nullable=False, comment="所属周结束日期")
     is_deleted = Column(Boolean, nullable=False, default=False, comment="软删除标记")
@@ -240,12 +241,17 @@ def _needs_migration(engine) -> bool:
     判断旧库是否需要结构升级：
       - projects 表缺少 status 列（项目状态功能）
       - goals 表不存在（目标看板）
+      - tasks 表缺少 sort_order 列（拖拽排序功能）
     """
     if not _sqlite_has_table(engine, "projects"):
         return False  # 全新的空库，create_all 会建全
     return (
         not _sqlite_has_column(engine, "projects", "status")
         or not _sqlite_has_table(engine, "goals")
+        or (
+            _sqlite_has_table(engine, "tasks")
+            and not _sqlite_has_column(engine, "tasks", "sort_order")
+        )
     )
 
 
@@ -280,6 +286,7 @@ def _migrate_schema(engine):
     """
     SQLite 增量迁移（幂等）：
       - projects.status：旧库补列，默认 active，历史项目视为进行中
+      - tasks.sort_order：旧库补列，并按原有 created_at 顺序回填同级序号
     """
     if _sqlite_has_table(engine, "projects") and not _sqlite_has_column(engine, "projects", "status"):
         with engine.begin() as conn:
@@ -287,6 +294,30 @@ def _migrate_schema(engine):
                 "ALTER TABLE projects ADD COLUMN status VARCHAR(20) NOT NULL DEFAULT 'active'"
             )
         logger.info("迁移完成：projects.status 列已添加（历史项目默认 active）")
+
+    if _sqlite_has_table(engine, "tasks") and not _sqlite_has_column(engine, "tasks", "sort_order"):
+        with engine.begin() as conn:
+            conn.exec_driver_sql(
+                "ALTER TABLE tasks ADD COLUMN sort_order FLOAT NOT NULL DEFAULT 0"
+            )
+        # 按「同项目 + 同父任务 + 同周」分组，用原 created_at 顺序回填 0,1,2...，
+        # 保证升级后界面顺序与升级前完全一致（父任务 parent_id 用 -1 归一化）
+        from collections import defaultdict
+        with Session(engine) as session:
+            rows = session.query(
+                Task.id, Task.project_id, Task.parent_id, Task.week_start, Task.week_end
+            ).order_by(
+                Task.project_id.asc(), Task.created_at.asc(), Task.id.asc()
+            ).all()
+            counters = defaultdict(int)
+            for tid, pid, parent_id, ws, we in rows:
+                key = (pid, parent_id if parent_id is not None else -1, ws, we)
+                session.query(Task).filter(Task.id == tid).update(
+                    {Task.sort_order: float(counters[key])}, synchronize_session=False
+                )
+                counters[key] += 1
+            session.commit()
+        logger.info("迁移完成：tasks.sort_order 列已添加并按原顺序回填")
 
 
 def init_db():
